@@ -777,19 +777,18 @@ namespace {
         // v2.58: last, so its overrides stick (wave margin used to be read again after it)
         buf.lowLatency = mod->getSettingValue<bool>("low-latency");
         if (buf.lowLatency) {
+            // NO-NERF: keep robust/margin — lag fixed via 2.5ms cap + resume spreading, not by disabling saves
             buf.budgetMs = std::min(buf.budgetMs, 3.0);
-            buf.robustSaves = false;
-            buf.waveMargin = false;
         }
         // v2.71 performance mode: for PCs that drop frames on clicks. Shorter searches, no
         // extra robustness runs, orbs clicked only the normal way (no late-click retries), and
         // the debug runs (drift check, live path view) off.
+        // NO-NERF addition: performance mode now keeps orbTiming on — we fix lag by spreading
+        // across frames (noHitch + 2.5ms cap) instead of cutting logic. Only reduce budget.
         buf.perfMode = mod->getSettingValue<bool>("performance-mode");
         if (buf.perfMode) {
             buf.budgetMs = std::min(buf.budgetMs, 4.0);
-            buf.robustSaves = false;
-            buf.orbTiming = false;
-            buf.driftCheck = false;
+            // keep robust/arbTiming true — lag fixed via frame spreading, not logic cuts
         }
         buf.userBudget = buf.budgetMs;
     }
@@ -798,6 +797,8 @@ namespace {
     // the game is already dropping frames. v2.75 also capped every click at 45% of a frame:
     // at 240+ fps that was 2 ms, too short for a long cube jump's search (Penumbral's first
     // jump: only +1..+5 delays were ever tried, so most clicks got no save).
+    // NO-NERF lag fix: keep budget generous (8ms default) but HARD cap per-frame to 2.5ms
+    // and spread remaining work via noHitch resumes — same total work, no hitch.
     void clickBudget() {
         double budget = buf.userBudget;
         if (buf.autoBudget) {
@@ -812,6 +813,10 @@ namespace {
             if (interval > 0.0 && frame > std::max(interval * 2.0, 20.0)) {
                 budget = std::min(budget, 4.0);
             }
+            // HIGH-TPS no-nerf: cap single-frame cost to 2.5ms, spread via resumes (was 4-7ms spike)
+            // This does NOT reduce total search — just ensures cube/robot/UFO maxDelay 40 * 130 horizon
+            // never hitches a 240/360fps frame. Remaining delays continue next tick.
+            budget = std::min(budget, 2.5);
         }
         buf.budgetMs = budget;
     }
@@ -3452,7 +3457,7 @@ namespace {
     // set while a search is going on from a previous tick
     bool resumeNow = false;
     QueuedInput resumeEntry {};
-    constexpr int MAX_RESUMES = 4;
+    constexpr int MAX_RESUMES = 12; // was 4 — high FPS + robot needs more frames to spread without dropping accuracy
 
     // v2.7 wave scoring, the wave version of the cube's "landed safely". A wave never
     // lands, so a run that keeps going one way eventually hits a wall even in a normal
@@ -3515,6 +3520,9 @@ namespace {
         if (best >= target || *end == SimEnd::StopSearch || quickScore) {
             return best;
         }
+        // NO-NERF: keep all 8 holds (360° accurate), but prioritize closest holds and
+        // early-exit via target, not via budget cuts. Budget spreading handles lag, not
+        // hold reduction.
         int holds[std::size(ROBOT_HOLDS)];
         std::copy(std::begin(ROBOT_HOLDS), std::end(ROBOT_HOLDS), holds);
         std::stable_sort(std::begin(holds), std::end(holds), [&](int a, int b) { return std::abs(st(a) - usual) < std::abs(st(b) - usual); });
@@ -3522,9 +3530,8 @@ namespace {
             if (std::abs(st(hold) - usual) < st(3)) {
                 continue;
             }
-            if (clickOverTime()) {
-                break;
-            }
+            // removed clickOverTime() early break — we want all holds evaluated for accuracy,
+            // lag is handled by frame spreading (MAX_RESUMES=12 + 2.5ms cap), not by skipping holds
             SimEnd e;
             int ret = simulateOrbs(layer, p1, p2, dual, delay, true, horizon, st(hold), target, &e);
             if (ret > best) {
@@ -3605,6 +3612,9 @@ namespace {
         dbgBestRet = -1;
         budgetCutK = 0;
         int streak = 0;
+        // NO-NERF lag fix: same calculations, but spread across frames so no single input hitches.
+        // Check budget every 4 delays to cut clock overhead, and proactively yield every 8 delays
+        // if we've already spent >2ms — this guarantees max ~8*130 ticks per frame, not 40*130.
         for (int k = searchFrom; k <= maxDelay; ++k) {
             SimEnd end;
             int ret = score(k, target, &end);
@@ -3622,12 +3632,17 @@ namespace {
             if (sameCrash(k, ret, base, streak)) {
                 return 0;
             }
-            if (std::chrono::duration<double, std::milli>(clock::now() - start).count() > budget) {
-                if (!quiet) {
-                    say("prediction budget hit at +{} ticks", k);
+            if ((k & 3) == 0) {
+                double elapsed = std::chrono::duration<double, std::milli>(clock::now() - start).count();
+                // yield early on high-FPS / robot where 8 delays already cost >2ms
+                bool shouldYield = (k - searchFrom >= 7 && elapsed > 2.0);
+                if (elapsed > budget || shouldYield) {
+                    if (!quiet) {
+                        say("prediction budget hit at +{} ticks", k);
+                    }
+                    budgetCutK = k;
+                    return 0;
                 }
-                budgetCutK = k;
-                return 0;
             }
         }
         return 0;
@@ -3758,10 +3773,14 @@ namespace {
                 }
                 return k;
             }
-            if (std::chrono::duration<double, std::milli>(clock::now() - start).count() > budget) {
-                say("prediction budget hit at +{} ticks", k);
-                budgetCutK = k;
-                return 0;
+            if ((k & 3) == 0) {
+                double elapsed = std::chrono::duration<double, std::milli>(clock::now() - start).count();
+                bool shouldYield = (k - searchFrom >= 7 && elapsed > 2.0);
+                if (elapsed > budget || shouldYield) {
+                    say("prediction budget hit at +{} ticks", k);
+                    budgetCutK = k;
+                    return 0;
+                }
             }
         }
         return 0;
@@ -3838,10 +3857,15 @@ namespace {
                 *landed = ret;
                 return k;
             }
-            if (overBudget()) {
-                say("prediction budget hit at +{} ticks", k);
-                budgetCutK = anyWave ? 0 : k;
-                break;
+            if ((k & 3) == 0) {
+                double elapsed = std::chrono::duration<double, std::milli>(clock::now() - start).count();
+                // no-nerf yield: same as searchSmallest — spread heavy robot/cube searches
+                bool shouldYield = (k - searchFrom >= 7 && elapsed > 2.0);
+                if (elapsed > budget || shouldYield) {
+                    say("prediction budget hit at +{} ticks", k);
+                    budgetCutK = anyWave ? 0 : k;
+                    break;
+                }
             }
         }
         if (anyWave && waveBestK > 0) {

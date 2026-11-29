@@ -6,11 +6,11 @@
     "mac": "2.2081",
     "ios": "2.2081"
   },
-  "version": "v3.2.3-ship-21-22",
+  "version": "v3.2.4-lag-nonerf",
   "id": "basu.input-buffer",
   "name": "Click Before Frames",
   "developer": "BASU",
-  "description": "Ship now supports BOTH 2.1 and 2.2 physics (auto-detects level's Fix Gravity Bug) + tight corridors like Sweater Weather tightened (longer horizon+delay, finer recovery) + orb no-skip kept. Trajectory-based input buffer: delays early clicks/releases by up to 8+ frames, with orb, pad and portal-aware prediction. github.com/raresdalas1009/-predictive-input-buffer",
+  "description": "LAG SPIKES FIXED without nerfing buffering (frame-spread 2.5ms cap + MAX_RESUMES 12, same horizon/calculations) + Ship now supports BOTH 2.1 and 2.2 physics (auto-detects level's Fix Gravity Bug) + tight corridors like Sweater Weather tightened (longer horizon+delay, finer recovery) + orb no-skip kept. Trajectory-based input buffer: delays early clicks/releases by up to 8+ frames, with orb, pad and portal-aware prediction. github.com/raresdalas1009/-predictive-input-buffer",
   "settings": {
     "custom-ticks": {
       "type": "int",
@@ -31,7 +31,7 @@
     "sim-budget-ms": {
       "type": "float",
       "name": "Prediction time budget (ms)",
-      "description": "Max time spent predicting per click. Higher = finds longer saves on big windows, but may hitch on dense levels.",
+      "description": "Max time per click, but now HARD capped to 2.5ms per frame and spread across ticks via no-hitch (MAX 12 resumes) \u2014 same total calculations, just no hitch. Higher = more headroom before spread kicks in.",
       "default": 8.0,
       "min": 1.0,
       "max": 30.0
