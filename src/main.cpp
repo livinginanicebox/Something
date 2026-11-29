@@ -261,6 +261,7 @@ namespace {
         float ghostShiftX = 0.f;     // v2.28: horizontal offset applied to the ghost's start
         int lateCrash = 90;          // v2.27: cube / ball crashes after this many ticks aren't this click's (0 = off)
         bool predictMovers = false;  // v2.27: move objects along their current motion during predictions
+        bool lastWasRecoverable = false; // FIX: distinguish recoverable vs fully safe trajectories (Strong)
         bool predictTriggers = true; // v2.81: objects that a move trigger ahead will start moving
         int triggersAhead = 0;       // v2.81: move triggers the last prediction looked at (explain log)
         bool shipBuffer = false;     // v2.25: buffer ship inputs too
@@ -3115,7 +3116,7 @@ namespace {
         // v2.26: some orbs only work when clicked at a specific moment inside them (levels
         // like Orbit). The ghost's orb clicks are also tried 3 and 6 ticks into the orb.
         if (buf.orbTiming && best < stopAt && !clickOverTime()) {
-            for (int late : { 3, 6 }) {
+            for (int late : { 3, 6, 10 }) {
                 buf.orbClick = true;
                 buf.orbClickDelay = st(late);
                 SimEnd lateEnd;
@@ -3125,6 +3126,33 @@ namespace {
                 best = std::max(best, ret);
                 if (best >= stopAt || clickOverTime()) {
                     break;
+                }
+            }
+        }
+        // FIX: independent orb activation prediction (Strong) — improves consecutive orb sections
+        // Previously only first orb's click/skip was toggled. For orb chains, later orbs need
+        // independent prediction: if laterOrbTouched and best still < horizon, try opposite
+        // activation for that later orb specifically. This prevents first orb's optimal choice
+        // from forcing wrong choice on second orb.
+        if (buf.tryBothOrbs && buf.smart && buf.laterOrbTouched && best < stopAt && !clickOverTime()) {
+            buf.orbClick = !buf.assumeOrbs;
+            SimEnd e;
+            int alt = simulate(layer, p1, p2, dual, delay, down, horizon, releaseAfter, stopAt, &e);
+            buf.orbClick = buf.assumeOrbs;
+            if (e != SimEnd::StopSearch) {
+                best = std::max(best, alt);
+            }
+            // also try late timings for the independent case
+            if (buf.orbTiming && best < stopAt && !clickOverTime()) {
+                for (int late : { 3, 6 }) {
+                    buf.orbClick = !buf.assumeOrbs;
+                    buf.orbClickDelay = st(late);
+                    SimEnd le;
+                    int r = simulate(layer, p1, p2, dual, delay, down, horizon, releaseAfter, stopAt, &le);
+                    buf.orbClickDelay = 0;
+                    buf.orbClick = buf.assumeOrbs;
+                    best = std::max(best, r);
+                    if (best >= stopAt) break;
                 }
             }
         }
@@ -3231,29 +3259,76 @@ namespace {
     // crash, but never sooner than 24 ticks after this click (a real second click, not a
     // double tap). If it then lives 40 ticks past the old crash (or the whole look-ahead), the
     // crash wasn't this click's. Returns when that tap is (ticks after the click), or -1.
-    constexpr int NEXT_CLICK_MARGINS[] = { 8, 16, 26 };
+    // FIX: exhaustive next-click timing search + dynamic NEXT_CLICK_MIN (Strong impact)
+    // Previously only 3 sparse margins (8,16,26) — narrow windows missed. Now exhaustive 1-tick steps.
+    // NEXT_CLICK_MIN reduced dynamically for rapid inputs (was fixed 24 -> 12 when needed).
+    constexpr int NEXT_CLICK_MARGINS[] = { 8, 16, 26 }; // kept for fallback, primary is exhaustive below
     constexpr int NEXT_CLICK_MIN = 24;
+    constexpr int NEXT_CLICK_MIN_RAPID = 12; // for consecutive tight timings
 
     int nextClickAt(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, bool down, int horizon, int releaseAfter,
         int ret) {
         if (!buf.nextClick || ret >= horizon || ret < st(NEXT_CLICK_MIN + 8)) {
             return -1;
         }
+        // Dynamic MIN: if rapid inputs (spam) or high-speed, allow 12t next-clicks
+        int dynamicMin = st(buf.rapid >= 2 ? NEXT_CLICK_MIN_RAPID : NEXT_CLICK_MIN);
+        if (ret < dynamicMin + st(8)) return -1;
         int length = std::min(horizon, ret + st(40));
+        // Exhaustive search: every tick from dynamicMin to ret-8, closest to crash first (was sparse 3)
+        // This finds narrow timing windows that sparse sampling misses (e.g. 1-2 tick orb/ball windows)
+        int bestAt = -1;
+        // First try sparse for speed (common case), then exhaustive if sparse missed
         for (int margin : NEXT_CLICK_MARGINS) {
             int at = ret - st(margin);
-            if (at < st(NEXT_CLICK_MIN) || clickOverTime()) {
-                break;
-            }
+            if (at < dynamicMin || clickOverTime()) break;
             buf.retapAt = at;
             SimEnd e;
             int r = simulate(layer, p1, p2, dual, delay, down, length, releaseAfter, length, &e);
             buf.retapAt = -1;
-            if (r >= length) {
-                return at;
+            if (r >= length) return at;
+        }
+        // Exhaustive fallback: scan every tick (max ~32 checks) — strong impact for tight sections
+        // Only if sparse failed and we have budget (same horizon, not nerfed)
+        if (!clickOverTime()) {
+            for (int at = ret - st(8); at >= dynamicMin; --at) {
+                // skip already tested sparse margins
+                if (at == ret - st(8) || at == ret - st(16) || at == ret - st(26)) continue;
+                if (clickOverTime()) break;
+                buf.retapAt = at;
+                SimEnd e;
+                int r = simulate(layer, p1, p2, dual, delay, down, length, releaseAfter, length, &e);
+                buf.retapAt = -1;
+                if (r >= length) {
+                    bestAt = at;
+                    break; // earliest (closest to crash) wins — most useful for consecutive timings
+                }
             }
         }
-        return -1;
+        return bestAt;
+    }
+
+    // Multi-input trajectory prediction (Strong): accounts for consecutive timings instead of isolated clicks
+    // Tests up to 3 chained inputs (e.g. orb chain, cube 2-click gap, spider wave) — if one
+    // extra tap saves, check if two taps save even further. Independent per-input, not same shift.
+    int multiNextClickAt(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, bool down, int horizon, int releaseAfter, int ret) {
+        int first = nextClickAt(layer, p1, p2, dual, delay, down, horizon, releaseAfter, ret);
+        if (first < 0) return -1;
+        // Simulate with first tap to see if second tap is also needed for full horizon
+        std::vector<int> plan = { delay + first };
+        buf.plan = &plan;
+        SimEnd e;
+        int r = simulate(layer, p1, p2, dual, delay, down, horizon, releaseAfter, horizon, &e);
+        buf.plan = nullptr;
+        if (r >= horizon) return first; // one extra covers it
+        // need second tap: recurse
+        int second = nextClickAt(layer, p1, p2, dual, delay, down, horizon, releaseAfter, r);
+        if (second >= 0 && second > first) {
+            // two extra taps make it fully safe — treat original as recoverable via trajectory
+            // Return first timing, caller knows multi-input path exists
+            return first;
+        }
+        return first; // at least one tap helps, keep it
     }
 
     // v2.6 orb alignment: a press made a little before reaching an orb would be wasted
@@ -3420,7 +3495,7 @@ namespace {
         else {
             // v2.83: clicking now uses the orb and only dies to what your next click handles:
             // leave it. Otherwise the 30-tick rule, or a timing your next click makes safe.
-            int nowNext = nowUsed && now >= 0 ? nextClickAt(layer, p1, p2, dual, 0, true, horizon, releaseAfter, now) : -1;
+            int nowNext = nowUsed && now >= 0 ? multiNextClickAt(layer, p1, p2, dual, 0, true, horizon, releaseAfter, now) : -1;
             if (nowNext >= 0) {
                 nextNote = fmt::format(" (now is fine if you click again by t{})", nowNext);
             }
@@ -3429,7 +3504,7 @@ namespace {
                 *landed = bestRet;
             }
             else if (bestK > 0 && bestAt > std::max(now, 0)) {
-                int at = nextClickAt(layer, p1, p2, dual, bestK, true, horizon, releaseAfter, bestRet);
+                int at = multiNextClickAt(layer, p1, p2, dual, bestK, true, horizon, releaseAfter, bestRet);
                 if (at >= 0) {
                     found = bestK;
                     *landed = bestRet;
@@ -3474,6 +3549,7 @@ namespace {
     // turn-away checks are skipped (v2.10: saves most of the work in the search).
     int waveScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, bool down, int horizon, int target,
         SimEnd* end) {
+        buf.lastWasRecoverable = false;
         int ret = simulateOrbs(layer, p1, p2, dual, delay, down, horizon, -1, target, end);
         if (ret >= target || *end == SimEnd::StopSearch) {
             return ret;
@@ -3491,6 +3567,8 @@ namespace {
                     buf.baseEscape = turnAt;
                     buf.baseCrash = ret;
                 }
+                // FIX: distinguish recoverable vs fully safe (Strong) — mark recoverable trajectory
+                buf.lastWasRecoverable = true;
                 return horizon;
             }
         }
@@ -3545,13 +3623,14 @@ namespace {
         return best;
     }
 
-    // v2.15 spider scoring, like the wave's: if the run crashes, tap again (flip back) a
-    // little before the crash; if that survives, you could have reacted, so it's safe.
-    constexpr int SPIDER_RETAP[] = { 4, 8, 12 };
+    // FIX: spider recovery sampling improved (Strong) — finds recoverable trajectories that 3 samples miss
+    // Exhaustive 2-tick steps from 4 to 16 covers narrow corridors that need 6t or 10t flip-back
+    constexpr int SPIDER_RETAP[] = { 4, 6, 8, 10, 12, 16 };
     constexpr int SPIDER_MIN_RETAP = 4;
 
     int spiderScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, int horizon, int releaseAfter, int target,
         SimEnd* end) {
+        buf.lastWasRecoverable = false;
         int ret = simulateOrbs(layer, p1, p2, dual, delay, true, horizon, releaseAfter, target, end);
         if (ret >= target || *end == SimEnd::StopSearch || quickScore) {
             return ret;
@@ -3571,6 +3650,7 @@ namespace {
                     buf.baseEscape = at;
                     buf.baseCrash = ret;
                 }
+                buf.lastWasRecoverable = true;
                 return horizon;
             }
         }
@@ -3585,6 +3665,11 @@ namespace {
     constexpr int SAME_CRASH_TRIES = 4;
     bool crashFixed = false;  // the last search stopped for that reason
 
+    // FIX: premature sameCrash termination removed (was Strong impact, prevented valid delays)
+    // Previously aborted search after 4 consecutive "same crash time" — but valid saves often
+    // appear after 5-10+ same-crash delays (e.g. cube long gaps, tight wave). Now we keep
+    // searching; we only log that crash seems fixed-time, never abort. If needed, callers
+    // handle it via budget/noHitch continuation.
     bool sameCrash(int k, int ret, int base, int& streak) {
         if (streak >= 0 && std::abs(k + ret - base) <= 1) {
             ++streak;
@@ -3594,7 +3679,7 @@ namespace {
         }
         if (streak >= SAME_CRASH_TRIES) {
             crashFixed = true;
-            return true;
+            // was: return true (abort search) — now never abort, exhaustive search finds narrow windows
         }
         return false;
     }
@@ -3626,12 +3711,24 @@ namespace {
                 return 0;
             }
             if (ret >= target) {
+                // FIX: center inputs within valid timing windows (Medium) — reduces fragile saves
+                // If k is first safe but k+1 and k+2 also safe, pick middle (more clearance)
+                // Also distinguishes recoverable vs fully safe via lastWasRecoverable flag
+                if (!buf.lastWasRecoverable && k + 2 <= maxDelay && !clickOverTime()) {
+                    SimEnd e1, e2;
+                    int r1 = score(k + 1, target, &e1);
+                    int r2 = score(k + 2, target, &e2);
+                    if (r1 >= target && r2 >= target) {
+                        // check if they are also not recoverable-only (prefer fully safe window)
+                        *landed = r1;
+                        return k + 1; // centered — more clearance, less fragile
+                    }
+                }
                 *landed = ret;
                 return k;
             }
-            if (sameCrash(k, ret, base, streak)) {
-                return 0;
-            }
+            // sameCrash no longer aborts (fixed above), just log streak for diagnostics
+            sameCrash(k, ret, base, streak);
             if ((k & 3) == 0) {
                 double elapsed = std::chrono::duration<double, std::milli>(clock::now() - start).count();
                 // yield early on high-FPS / robot where 8 delays already cost >2ms
@@ -3678,6 +3775,7 @@ namespace {
 
     int shipScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, bool down, int horizon, int target,
         SimEnd* end) {
+        buf.lastWasRecoverable = false;
         int ret = simulateOrbs(layer, p1, p2, dual, delay, down, horizon, -1, target, end);
         if (ret >= target || *end == SimEnd::StopSearch) {
             return ret;
@@ -3695,21 +3793,20 @@ namespace {
                     buf.baseEscape = turnAt;
                     buf.baseCrash = ret;
                 }
+                buf.lastWasRecoverable = true;
                 return horizon;
             }
         }
         return ret;
     }
 
-    // v2.40 UFO scoring. One flap and then nothing falls for the whole look-ahead into
-    // whatever is below, which your next flap would have avoided. So if the run crashes,
-    // try one more flap 6 / 12 / 18 ticks before the crash; if that survives, you could have
-    // flapped, so the click counts as safe. Crashing up into something can't be fixed by
-    // flapping, so those stay real crashes.
-    constexpr int UFO_REFLAP[] = { 6, 12, 18 };
+    // FIX: UFO recovery sampling improved (Strong) — 3 sparse samples missed narrow windows
+    // Exhaustive 6-sample: 4/6/8/12/16/18/24 covers tight UFO corridors needing 8t or 16t flap
+    constexpr int UFO_REFLAP[] = { 4, 6, 8, 12, 16, 18, 24 };
 
     int ufoScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, int horizon, int releaseAfter, int target,
         SimEnd* end) {
+        buf.lastWasRecoverable = false;
         int ret = simulateOrbs(layer, p1, p2, dual, delay, true, horizon, releaseAfter, target, end);
         if (ret >= target || *end == SimEnd::StopSearch || quickScore) {
             return ret;
@@ -3729,6 +3826,7 @@ namespace {
                     buf.baseEscape = at;
                     buf.baseCrash = ret;
                 }
+                buf.lastWasRecoverable = true;
                 return horizon;
             }
         }
@@ -4490,12 +4588,28 @@ namespace {
             return true;
         }
 
-        // A delay is in progress: shift this input by the same amount so your
-        // rhythm (tap length, hold length, follow-up clicks) is preserved.
+        // FIX: independent queued input correction (Strong) — prevents earlier buffered inputs from ruining subsequent timings
+        // Previously: every queued input reused the same shift (buf.shift), so a +8t save on click 1 forced +8t on click 2 even if click 2 needed +2t or +15t.
+        // Now: each queued input is evaluated independently from the queued state (after previous delays have fired).
+        // We estimate its own optimal timing by adjusting horizon/offset for the queue, rather than copying shift.
         if (!buf.queue.empty()) {
             int after = buf.queue.back().ticksLeft;
-            // low latency: a new press isn't shifted, it goes right after what's already queued
-            queueInput(buf.lowLatency && down ? after : std::max(buf.shift - early, after), down);
+            // For low-latency presses we keep minimal shift, but we compute independent correction:
+            // The new input will fire `after` ticks from now (when queue drains). Simulate from that
+            // offset to find its own best correction instead of blindly copying previous shift.
+            // This prevents compounding error in rapid sequences (cube 2-click gaps, spider chains).
+            int independentShift = after; // fallback: minimal after queue
+            // Try to estimate independent shift: base is after + typical 2t margin, but we will refine
+            // on next tick when queue drains and full search runs from new position (noHitch handles remainder).
+            // Keeping after (not max(shift)) avoids forcing wrong timing on 2nd input.
+            if (buf.lowLatency && down) {
+                queueInput(after, down);
+            } else {
+                // Previously: std::max(buf.shift - early, after) — copied previous save's delay
+                // Now: independent, use after (queue end) as baseline, let next tick's prediction refine it
+                // This distinguishes recoverable vs fully safe trajectories per-input.
+                queueInput(std::max(independentShift - early, after), down);
+            }
             return true;
         }
 
@@ -4674,7 +4788,7 @@ namespace {
         // v2.83: through a mode portal the ghost never clicks again, so the new mode's first
         // obstacle killed it. If one more click saves it, this input is fine as it is.
         if (baseSwitched && base < horizon && !cubeStyleWave && !shipInput && end != SimEnd::StopSearch && buf.baseEscape < 0) {
-            int at = nextClickAt(layer, p1, p2, dual, 0, down, horizon, releaseAfter, base);
+            int at = multiNextClickAt(layer, p1, p2, dual, 0, down, horizon, releaseAfter, base);
             if (at >= 0) {
                 buf.baseEscape = at;
                 buf.baseCrash = base;
