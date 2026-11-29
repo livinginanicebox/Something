@@ -264,8 +264,9 @@ namespace {
         bool predictTriggers = true; // v2.81: objects that a move trigger ahead will start moving
         int triggersAhead = 0;       // v2.81: move triggers the last prediction looked at (explain log)
         bool shipBuffer = false;     // v2.25: buffer ship inputs too
-        int shipSpamGap = 6;         // v2.44: ship feathering is normal control, only taps closer than this are spam
-        int shipMaxDelay = 2;        // v2.25: ship's own max delay (240/s ticks)
+        int shipSpamGap = 4;         // v2.44: tight corridors (Sweater Weather) need 4, not 6
+        int shipMaxDelay = 8;        // v2.25: Sweater Weather tight corridors need 8 (was 2)
+        int shipHorizon = 96;        // ship lookahead for tight corridors (was hardcoded 48)
         // v2.88 per-mode frames (menu's Custom tab): each game mode's own max delay, in 240/s
         // ticks, used instead of the stage's when on. Order: MODE_NAMES.
         bool perMode = false;
@@ -764,6 +765,7 @@ namespace {
         buf.noHitch = mod->getSettingValue<bool>("no-hitch-searches");
         buf.nextClick = mod->getSettingValue<bool>("plan-next-click");
         buf.shipMaxDelay = static_cast<int>(mod->getSettingValue<int64_t>("ship-max-delay"));
+        buf.shipHorizon = static_cast<int>(mod->getSettingValue<int64_t>("ship-horizon"));
         readModeTicks();
         buf.shipSpamGap = static_cast<int>(mod->getSettingValue<int64_t>("ship-spam-gap"));
         buf.cbfSync = mod->getSettingValue<bool>("cbf-sync");
@@ -3652,9 +3654,9 @@ namespace {
     }
 
     // v2.25 ship scoring. Like the wave: a crash only counts if you couldn't have recovered.
-    // Ship has momentum, so recovery (the opposite input) is tried earlier before the crash:
-    // 8, 16 and 24 ticks.
-    constexpr int SHIP_RECOVER[] = { 8, 16, 24 };
+    // Ship has momentum, so recovery (the opposite input) is tried earlier before the crash.
+    // Sweater Weather tight corridors need finer steps: 4/8/12/16/24.
+    constexpr int SHIP_RECOVER[] = { 4, 8, 12, 16, 24 };
 
     int shipScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, bool down, int horizon, int target,
         SimEnd* end) {
@@ -4497,13 +4499,21 @@ namespace {
         }
 
         bool anyFlyer = isFlying(p1) || (p2 && isFlying(p2));  // wave / ufo / swing
-        int horizon = st(anyFlyer ? 48 : std::clamp(buf.groundHorizon, 48, 240));
+        int horizon = 0;
+        if (anyShip && !anyWave) {
+            horizon = st(std::clamp(buf.shipHorizon, 48, 240));
+        } else if (anyFlyer) {
+            horizon = st(48);
+        } else {
+            horizon = st(std::clamp(buf.groundHorizon, 48, 240));
+        }
         if (anyWave) {
             horizon = fullWaveHorizon(mini);
         }
         int maxDelay = st(anyWave ? buf.ticksWave : (anyShip ? std::clamp(buf.shipMaxDelay, 0, 16) : buf.ticksAll));
         if (buf.lowLatency) {
-            maxDelay = std::min(maxDelay, st(4));  // at most 1 frame (60 fps) of delay
+            int cap = anyShip ? st(8) : st(4);
+            maxDelay = std::min(maxDelay, cap);
         }
         if (buf.perMode) {
             maxDelay = st(buf.modeTicks[modeIndex(p1, p2)]);  // v2.88: your frames for this mode (over low latency's cap)
