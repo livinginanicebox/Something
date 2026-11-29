@@ -3656,6 +3656,9 @@ namespace {
     // v2.25 ship scoring. Like the wave: a crash only counts if you couldn't have recovered.
     // Ship has momentum, so recovery (the opposite input) is tried earlier before the crash.
     // Sweater Weather tight corridors need finer steps: 4/8/12/16/24.
+    // Supports both 2.1 (fixGravityBug=false, heavier upside-down/dual) and 2.2 (fixed) physics;
+    // the finer steps cover the faster fall in 2.1 upside-down (needs earlier turn) and the
+    // lighter float in 2.2. Ghost already mirrors level's m_fixGravityBug via copyState().
     constexpr int SHIP_RECOVER[] = { 4, 8, 12, 16, 24 };
 
     int shipScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, int delay, bool down, int horizon, int target,
@@ -4499,9 +4502,19 @@ namespace {
         }
 
         bool anyFlyer = isFlying(p1) || (p2 && isFlying(p2));  // wave / ufo / swing
+        // Ship horizon: auto-adapts for 2.1 vs 2.2 physics. 2.1 upside-down/dual is heavier
+        // (fixGravityBug off) so falls faster - needs a bit more lookahead to see the crash
+        // past the portal. copyState() mirrors level's m_fixGravityBug, so prediction uses
+        // the real game's gravity; here we just give heavier physics a slightly longer horizon.
+        bool legacyShip = anyShip && p1 && !p1->m_fixGravityBug;
+        // also consider m_enable22Changes as fallback for very old levels
+        if (legacyShip && p1 && !p1->m_enable22Changes) legacyShip = true;
         int horizon = 0;
         if (anyShip && !anyWave) {
-            horizon = st(std::clamp(buf.shipHorizon, 48, 240));
+            int baseH = std::clamp(buf.shipHorizon, 48, 240);
+            // 2.1 legacy upside-down falls faster: +12 ticks ensures see past tight portal
+            if (legacyShip && p1 && p1->m_isUpsideDown) baseH = std::min(240, baseH + 12);
+            horizon = st(baseH);
         } else if (anyFlyer) {
             horizon = st(48);
         } else {

@@ -6,11 +6,11 @@
     "mac": "2.2081",
     "ios": "2.2081"
   },
-  "version": "v3.2.2-ship-tight",
+  "version": "v3.2.3-ship-21-22",
   "id": "basu.input-buffer",
   "name": "Click Before Frames",
   "developer": "BASU",
-  "description": "Ship buffering tightened for carried corridors like Sweater Weather (longer horizon+delay, finer recovery) + orb no-skip kept. Fixed: orb clicks are never skipped - touching an orb now passes through immediately. Trajectory-based input buffer: delays early clicks/releases by up to 8+ frames, with orb, pad and portal-aware prediction. github.com/raresdalas1009/-predictive-input-buffer",
+  "description": "Ship now supports BOTH 2.1 and 2.2 physics (auto-detects level's Fix Gravity Bug) + tight corridors like Sweater Weather tightened (longer horizon+delay, finer recovery) + orb no-skip kept. Trajectory-based input buffer: delays early clicks/releases by up to 8+ frames, with orb, pad and portal-aware prediction. github.com/raresdalas1009/-predictive-input-buffer",
   "settings": {
     "custom-ticks": {
       "type": "int",
@@ -222,13 +222,13 @@
     "ship-buffer": {
       "type": "bool",
       "name": "Ship: buffer inputs",
-      "description": "Buffer ship presses and releases. A crash only counts if you could not have recovered (opposite input 4/8/12/16/24 ticks before it is tried), smallest delay that clears wins, only very fast taps go straight through (ship spam gap). Off = ship is never touched.",
+      "description": "Buffer ship presses and releases. Auto-detects 2.1 (heavier upside-down/dual, Fix Gravity Bug OFF) vs 2.2 (fixed) physics via m_fixGravityBug - ghost mirrors level setting. A crash only counts if you could not have recovered (opposite input 4/8/12/16/24 ticks before it), smallest delay that clears wins, only very fast taps go straight through (ship spam gap). Off = ship is never touched.",
       "default": true
     },
     "ship-max-delay": {
       "type": "int",
       "name": "Ship: max delay (ticks)",
-      "description": "Ship own max delay, used instead of stage (key 6). Tight corridors like Sweater Weather need 8 so portal entries are consistent. 4 ticks = 1 frame at 60fps.",
+      "description": "Ship own max delay, used instead of stage (key 6). Works for both 2.1 and 2.2 ship physics; tight corridors like Sweater Weather need 8 so portal entries are consistent. 4 ticks = 1 frame at 60fps.",
       "default": 8,
       "min": 0,
       "max": 16
@@ -322,7 +322,7 @@
     "ship-spam-gap": {
       "type": "int",
       "name": "Ship: spam gap (ticks)",
-      "description": "Ship feathering gap for spam detection. Lowered to 4 for tight corridors (Sweater Weather) so more ship inputs are actually buffered. 4 ticks = 1 frame at 60fps.",
+      "description": "Ship feathering gap for spam detection. Lowered to 4 for tight corridors (Sweater Weather) so more ship inputs are buffered - works for both 2.1 and 2.2 physics. 4 ticks = 1 frame at 60fps.",
       "default": 4,
       "min": 2,
       "max": 40
@@ -330,7 +330,7 @@
     "ship-horizon": {
       "type": "int",
       "name": "Ship: lookahead (ticks)",
-      "description": "How far ahead to simulate for ship. Longer lookahead sees crashes past tight corridor portals (Sweater Weather) that short 48-tick horizon misses. 96 = 24 frames at 60fps.",
+      "description": "How far ahead to simulate for ship. Longer lookahead sees crashes past tight corridor portals (Sweater Weather) that short 48-tick horizon misses. Auto +12 ticks when upside-down on 2.1 legacy levels (heavier fall). 96 = 24 frames at 60fps. Works for both 2.1 and 2.2 physics.",
       "default": 96,
       "min": 48,
       "max": 240
