@@ -732,7 +732,7 @@ namespace {
         buf.orbTiming = mod->getSettingValue<bool>("orb-timing");
         buf.orbAlignGround = mod->getSettingValue<bool>("orb-align-ground");
         // FIX: new setting, default true if missing (for older saves)
-        if (mod->getSettingDefinition("orb-never-skip")) {
+        if (mod->hasSetting("orb-never-skip")) {
             buf.orbNeverSkip = mod->getSettingValue<bool>("orb-never-skip");
         } else {
             buf.orbNeverSkip = true;
